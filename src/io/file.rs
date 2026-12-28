@@ -18,6 +18,7 @@ pub enum VerificationError {
     Io(io::Error),
 }
 
+const PART_TAG_LEN: usize = 8;
 const CHECKSUM_CANCELLATION_ERROR: &str = "Checksum calculation cancelled";
 
 fn calculate_md5_sync(path: &Path) -> io::Result<String> {
@@ -180,28 +181,13 @@ pub async fn check_existing_resource_interruptible(
     if let Some(size) = expected_size
         && metadata.len() != size
     {
-        if metadata.len() > size {
-            tokio::fs::remove_file(path)
-                .await
-                .map_err(VerificationError::Io)?;
-        }
         return Ok(true);
     }
 
-    if let Some(checksum) = checksum {
-        match verify_checksum_interruptible(path, checksum, should_stop).await {
-            Ok(true) => {}
-            Ok(false) => {
-                tokio::fs::remove_file(path)
-                    .await
-                    .map_err(VerificationError::Io)?;
-                return Ok(true);
-            }
-            Err(err) => return Err(err),
-        }
+    match checksum {
+        Some(checksum) => Ok(!verify_checksum_interruptible(path, checksum, should_stop).await?),
+        None => Ok(false),
     }
-
-    Ok(false)
 }
 
 pub async fn file_size(path: &Path) -> u64 {
@@ -215,6 +201,73 @@ pub async fn file_size(path: &Path) -> u64 {
 pub fn resource_local_path(folder: &Path, dest: &str) -> PathBuf {
     let normalized = dest.replace('\\', "/");
     folder.join(normalized.trim_start_matches('/'))
+}
+
+/// Rejects paths that would leave the game folder
+pub fn safe_dest(dest: &str) -> bool {
+    let dest = dest.replace('\\', "/");
+    !dest.is_empty()
+        && !dest.contains(':')
+        && dest
+            .trim_start_matches('/')
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// Resume only if checksum is equal between part file and remote
+pub fn part_path(path: &Path, checksum: Option<&Checksum>) -> PathBuf {
+    let tag: String = checksum
+        .map(Checksum::expected)
+        .unwrap_or_default()
+        .chars()
+        .filter(char::is_ascii_hexdigit)
+        .take(PART_TAG_LEN)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    if !tag.is_empty() {
+        name.push(format!(".{tag}"));
+    }
+    name.push(".part");
+    path.with_file_name(name)
+}
+
+fn is_part_of(candidate: &str, filename: &str) -> bool {
+    let Some(middle) = candidate
+        .strip_prefix(filename)
+        .and_then(|rest| rest.strip_suffix(".part"))
+    else {
+        return false;
+    };
+    middle.is_empty()
+        || middle.strip_prefix('.').is_some_and(|tag| {
+            tag.len() == PART_TAG_LEN && tag.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
+pub async fn install_part(part: &Path, path: &Path) -> io::Result<()> {
+    let part = part.to_path_buf();
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        fs::rename(&part, &path)?;
+        if let (Some(folder), Some(filename)) =
+            (path.parent(), path.file_name().and_then(|n| n.to_str()))
+            && let Ok(entries) = fs::read_dir(folder)
+        {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| is_part_of(name, filename))
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
 pub fn get_filename(path: &str) -> String {
@@ -269,7 +322,7 @@ pub fn get_dir() -> Result<PathBuf, io::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{VerificationError, check_existing_file_interruptible};
+    use super::{VerificationError, check_existing_file_interruptible, safe_dest};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -294,6 +347,16 @@ mod tests {
             super::resource_local_path(&folder, "/ClearThirdParty.exe"),
             folder.join("ClearThirdParty.exe")
         );
+    }
+
+    #[test]
+    fn unsafe_destinations_are_rejected() {
+        for dest in ["../a", "a/../../b", "C:/a", "..\\a", "", "/", "a//b"] {
+            assert!(!safe_dest(dest), "{dest}");
+        }
+        for dest in ["/Client/a.pak", "Client\\a.pak", "a..b"] {
+            assert!(safe_dest(dest), "{dest}");
+        }
     }
 
     fn unique_path(name: &str) -> PathBuf {
@@ -327,7 +390,8 @@ mod tests {
                 .await
                 .unwrap()
         );
-        assert!(!path.exists());
+        assert!(path.exists());
+        let _ = fs::remove_file(path);
     }
 
     #[tokio::test]
@@ -367,7 +431,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn check_existing_file_interruptible_returns_true_and_deletes_oversized_file() {
+    async fn check_existing_file_interruptible_returns_true_and_keeps_oversized_file() {
         let path = unique_path("oversized");
         fs::write(&path, b"abcd").unwrap();
 
@@ -381,11 +445,12 @@ mod tests {
         .unwrap();
 
         assert!(result);
-        assert!(!path.exists());
+        assert!(path.exists());
+        let _ = fs::remove_file(path);
     }
 
     #[tokio::test]
-    async fn check_existing_file_interruptible_returns_true_and_deletes_for_checksum_mismatch() {
+    async fn check_existing_file_interruptible_returns_true_and_keeps_file_on_checksum_mismatch() {
         let path = unique_path("checksum-mismatch");
         fs::write(&path, b"abc").unwrap();
 
@@ -399,7 +464,8 @@ mod tests {
         .unwrap();
 
         assert!(result);
-        assert!(!path.exists());
+        assert!(path.exists());
+        let _ = fs::remove_file(path);
     }
 
     #[tokio::test]

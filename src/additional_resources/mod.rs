@@ -18,8 +18,8 @@ use tokio::task::JoinSet;
 use crate::{
     config::cfg::{Config, ResourceItem},
     config::status::Status,
-    io::util::read_line,
-    network::client::build_download_url,
+    io::util::{ask_choice, read_line},
+    network::{client::build_download_url, mirrors::try_mirrors},
 };
 use crypto::RemoteCrypto;
 
@@ -247,38 +247,31 @@ async fn discover_videos(
         format!("VideoManifest_{quality}.json")
     };
     let route = format!("{mix}/Windows/{}/Video/{filename}", context.package_version);
-    let mut last_error = String::new();
-    for prefix in prefixes {
-        let url = build_download_url(prefix, &route);
-        let result = async {
-            let bytes = fetch_bytes(client, &url).await?;
-            if !format!("{:x}", Sha1::digest(&bytes)).eq_ignore_ascii_case(expected) {
-                return Err(format!("Video manifest SHA-1 mismatch from {prefix}"));
-            }
-            manifest::parse_manifest(&settings.crypto.decode(&bytes)?, &quality)
+    let mut resources = try_mirrors(prefixes, async |prefix| {
+        let bytes = fetch_bytes(client, &build_download_url(prefix, &route)).await?;
+        if !format!("{:x}", Sha1::digest(&bytes)).eq_ignore_ascii_case(expected) {
+            return Err(format!("Video manifest SHA-1 mismatch from {prefix}"));
         }
-        .await;
-        match result {
-            Ok(mut resources) => {
-                for item in &mut resources {
-                    let filename = item
-                        .remote_path
-                        .as_deref()
-                        .ok_or("Missing video remote path")?;
-                    item.remote_path = Some(format!(
-                        "{res}/Windows/{}/Video/{filename}",
-                        context.package_version
-                    ));
-                }
-                return Ok(resources);
-            }
-            Err(error) => last_error = error,
-        }
+        manifest::parse_manifest(&settings.crypto.decode(&bytes)?, &quality)
+    })
+    .await
+    .map_err(|error| {
+        format!(
+            "No valid video manifest for package {}: {error}",
+            context.package_version
+        )
+    })?;
+    for item in &mut resources {
+        let filename = item
+            .remote_path
+            .as_deref()
+            .ok_or("Missing video remote path")?;
+        item.remote_path = Some(format!(
+            "{res}/Windows/{}/Video/{filename}",
+            context.package_version
+        ));
     }
-    Err(format!(
-        "No valid video manifest for package {}: {last_error}",
-        context.package_version
-    ))
+    Ok(resources)
 }
 
 fn choose_resources(resources: &[ResourceItem]) -> Result<Option<Vec<ResourceItem>>, String> {
@@ -289,63 +282,55 @@ fn choose_resources(resources: &[ResourceItem]) -> Result<Option<Vec<ResourceIte
         (resources.len() / 2).to_string().cyan(),
         bytes as f64 / 1024_f64.powi(3)
     );
-    println!("{} 1. All videos", Status::question());
-    println!("{} 2. Specific packages", Status::question());
-    println!("{} 3. Cancel", Status::question());
-    loop {
-        print!(
-            "\n{} Choose videos to download (1, 2 or 3): ",
-            Status::question()
-        );
-        std::io::stdout().flush().map_err(|e| e.to_string())?;
-        let input = read_line().map_err(|e| e.to_string())?;
-        if input.is_empty() {
-            return Err("Input closed before video selection".into());
-        }
-        match input.trim() {
-            "1" => return Ok(Some(resources.to_vec())),
-            "2" => {
-                let ids: std::collections::BTreeSet<_> = resources
-                    .iter()
-                    .filter_map(|item| item.dest.rsplit('/').nth(1))
-                    .collect();
-                println!(
-                    "{} Available package IDs: {}",
-                    Status::info(),
-                    ids.into_iter().collect::<Vec<_>>().join(", ").cyan()
+    let options = ["All videos", "Specific packages", "Cancel"];
+    for (i, label) in options.iter().enumerate() {
+        println!("{} {}. {label}", Status::question(), i + 1);
+    }
+    println!();
+
+    let selected = ask_choice("Choose videos to download", options.len())?;
+    match options[selected] {
+        "All videos" => Ok(Some(resources.to_vec())),
+        "Specific packages" => {
+            let ids: std::collections::BTreeSet<_> = resources
+                .iter()
+                .filter_map(|item| item.dest.rsplit('/').nth(1))
+                .collect();
+            println!(
+                "{} Available package IDs: {}",
+                Status::info(),
+                ids.into_iter().collect::<Vec<_>>().join(", ").cyan()
+            );
+            println!(
+                "{} Enter full IDs (e.g. 100_0), or a number to select all its variants",
+                Status::info()
+            );
+            loop {
+                print!(
+                    "{} Enter package IDs (comma-separated): ",
+                    Status::question()
                 );
-                println!(
-                    "{} Enter full IDs (e.g. 100_0), or a number to select all its variants",
-                    Status::info()
-                );
-                loop {
-                    print!(
-                        "{} Enter package IDs (comma-separated): ",
-                        Status::question()
-                    );
-                    std::io::stdout().flush().map_err(|e| e.to_string())?;
-                    let ids = read_line().map_err(|e| e.to_string())?;
-                    if ids.is_empty() {
-                        return Err("Input closed before package selection".into());
+                std::io::stdout().flush().map_err(|e| e.to_string())?;
+                let ids = read_line().map_err(|e| e.to_string())?;
+                if ids.is_empty() {
+                    return Err("Input closed before package selection".into());
+                }
+                match manifest::select_packages(resources, ids.trim()) {
+                    Ok(items) => {
+                        let size: u64 = items.iter().filter_map(|i| i.size).sum();
+                        println!(
+                            "{} Selected {} video packages ({:.2} GiB)",
+                            Status::info(),
+                            (items.len() / 2).to_string().cyan(),
+                            size as f64 / 1024_f64.powi(3)
+                        );
+                        return Ok(Some(items));
                     }
-                    match manifest::select_packages(resources, ids.trim()) {
-                        Ok(items) => {
-                            let size: u64 = items.iter().filter_map(|i| i.size).sum();
-                            println!(
-                                "{} Selected {} video packages ({:.2} GiB)",
-                                Status::info(),
-                                (items.len() / 2).to_string().cyan(),
-                                size as f64 / 1024_f64.powi(3)
-                            );
-                            return Ok(Some(items));
-                        }
-                        Err(e) => println!("{} {e}", Status::error()),
-                    }
+                    Err(e) => println!("{} {e}", Status::error()),
                 }
             }
-            "3" => return Ok(None),
-            _ => println!("{} Invalid choice, please enter 1, 2 or 3", Status::error()),
         }
+        _ => Ok(None),
     }
 }
 
@@ -356,18 +341,7 @@ pub fn ask_quality() -> Result<String, String> {
 fn ask_quality_for(label: &str) -> Result<String, String> {
     println!("\n{} {label}:", Status::info());
     println!("1. SD (Standard)\n2. HD (High)\n3. UHD (Ultra High)");
-    loop {
-        print!("{} Select quality (1, 2 or 3): ", Status::question());
-        std::io::stdout().flush().map_err(|e| e.to_string())?;
-        let input = read_line().map_err(|e| e.to_string())?;
-        if input.is_empty() {
-            return Err("Input closed before quality selection".into());
-        }
-        match input.trim() {
-            "1" => return Ok("SD".into()),
-            "2" => return Ok("HD".into()),
-            "3" => return Ok("UHD".into()),
-            _ => println!("{} Invalid choice, please enter 1, 2 or 3", Status::error()),
-        }
-    }
+    let qualities = ["SD", "HD", "UHD"];
+    let selected = ask_choice("Select quality", qualities.len())?;
+    Ok(qualities[selected].into())
 }

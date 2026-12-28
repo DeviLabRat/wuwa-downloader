@@ -1,5 +1,4 @@
 use colored::*;
-use reqwest::Client;
 
 #[cfg(not(target_os = "windows"))]
 use std::process::Command;
@@ -41,9 +40,12 @@ use wuwa_downloader::{
         console::print_results,
         file::get_dir,
         logging::setup_logging,
-        util::{ask_concurrency, exit_with_error, parse_resources, setup_ctrlc},
+        util::{ask_concurrency, exit_with_error, parse_resources, setup_ctrlc, unique_resources},
     },
-    network::client::{ask_download_mode, fetch_index, get_config},
+    network::{
+        client::{ask_download_mode, build_client, fetch_index, get_config},
+        mirrors::sort_cdns_by_speed,
+    },
 };
 
 #[tokio::main]
@@ -60,7 +62,10 @@ async fn main() {
     }
 
     let log_file = setup_logging();
-    let client = Client::new();
+    let client = match build_client() {
+        Ok(client) => client,
+        Err(e) => exit_with_error(&log_file, &e),
+    };
 
     let mode = match ask_download_mode(&client) {
         Ok(mode) => mode,
@@ -112,23 +117,31 @@ async fn main() {
         options.verify_concurrency.to_string().cyan()
     );
 
-    let (config, resources) = if let Some(config) = config {
+    let (config, resources) = if let Some(mut config) = config {
+        sort_cdns_by_speed(&client, &mut config, &[], &log_file).await;
+
         let mut resources = Vec::new();
-        for index_url in &config.index_urls {
-            let data = match fetch_index(&client, index_url, &log_file).await {
-                Ok(data) => data,
-                Err(e) => exit_with_error(&log_file, &e),
-            };
-            match parse_resources(&data) {
+        for mirrors in &config.index_urls {
+            match fetch_index(&client, mirrors, &log_file, parse_resources).await {
                 Ok(items) => resources.extend(items),
-                Err(err) => exit_with_error(&log_file, &err),
+                Err(e) => exit_with_error(&log_file, &e),
             }
         }
 
-        (config, resources)
+        match unique_resources(resources) {
+            Ok(resources) => (config, resources),
+            Err(e) => exit_with_error(&log_file, &e),
+        }
     } else if let Some(settings) = additional_resources_settings {
         match additional_resources::discover_resources(&client, &folder, &settings).await {
-            Ok(Some(plan)) => plan,
+            Ok(Some((mut config, resources))) => {
+                let resources = match unique_resources(resources) {
+                    Ok(resources) => resources,
+                    Err(e) => exit_with_error(&log_file, &e),
+                };
+                sort_cdns_by_speed(&client, &mut config, &resources, &log_file).await;
+                (config, resources)
+            }
             Ok(None) => return,
             Err(error) => exit_with_error(&log_file, &error),
         }
@@ -163,5 +176,8 @@ async fn main() {
 
     if should_stop.load(std::sync::atomic::Ordering::SeqCst) {
         std::process::exit(130);
+    }
+    if result.failed > 0 {
+        std::process::exit(1);
     }
 }

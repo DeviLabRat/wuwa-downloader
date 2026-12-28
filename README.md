@@ -6,7 +6,7 @@
 
 # Wuthering Waves Downloader
 
-[![Rust nightly](https://img.shields.io/badge/Rust-1.87.0--nightly-orange?logo=rust)](https://www.rust-lang.org/) [![License](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-1.88%2B-orange?logo=rust)](https://www.rust-lang.org/) [![License](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
 
 High-performance, resilient downloader for Wuthering Waves with multi-CDN fallback, integrity verification, and a clean TUI experience.
 
@@ -27,9 +27,10 @@ High-performance, resilient downloader for Wuthering Waves with multi-CDN fallba
 
 ## ✨ Features
 - **Multi-CDN fallback**: Automatically tries multiple mirrors on failures
+- **CDN speed check**: Tests every CDN at start and uses the fastest one first
 - **Interactive version selection**: Choose Live/Beta and OS/CN variants
 - **Pipeline downloads**: Verification workers and download workers run concurrently
-- **Integrity checks**: Per-file MD5/SHA-1 verification; corrupted or oversized files are deleted before download
+- **Integrity checks**: Per-file MD5/SHA-1 verification; a corrupted or oversized file is replaced only after its new copy is downloaded and verified
 - **Smart retries**: Up to 3 retry attempts per CDN with robust timeouts
 - **Streaming downloads**: Chunked I/O with resume support when possible
 - **Clear progress**: Verification bar, total download bar, and per-worker progress bars
@@ -37,15 +38,12 @@ High-performance, resilient downloader for Wuthering Waves with multi-CDN fallba
 - **Detailed logs**: Errors recorded with timestamps in `logs.log`
 
 ## 📦 Requirements
-- **Rust nightly toolchain**: 1.87.0-nightly or newer
+- **Rust**: 1.88 or newer
 - **Windows**: Full console experience
 - **Linux**: Fully supported
 
 ## 🛠️ Installation
 ```bash
-rustup toolchain install nightly
-rustup default nightly
-
 git clone https://github.com/yuhkix/wuwa-downloader.git
 cd wuwa-downloader
 
@@ -87,13 +85,16 @@ Extracting bootstrap configuration from PAK archives requires [vrepak](https://g
 ### How It Works
 - Remote config discovery via JSON
 - Index parsing for resource listing
+- Unsafe paths and conflicting entries stop the program with an error
+- CDN speed check with a small download from each CDN
 - Index `size` metadata is used instead of per-file HEAD preflight checks
 - Verification workers validate local files before enqueueing downloads
 - Download workers consume a shared queue with resume and CDN fallback support
-- MD5 checksum validation and pre-delete handling for corrupted files
+- MD5/SHA-1 checksum validation; downloads go to a `.part` file that replaces the old file after verification
 
 ### Key Components
 - `src/network/client.rs`: Config and download management
+- `src/network/mirrors.rs`: CDN fallback and speed check
 - `src/io/util.rs`: Resource parsing, prompts, and process control helpers
 - `src/io/file.rs`: File operations and path handling
 - `src/io/logging.rs`: Error logging system
@@ -102,10 +103,14 @@ Extracting bootstrap configuration from PAK archives requires [vrepak](https://g
 
 ## ⚙️ Configuration
 - **Retry Policy**: 3 attempts per CDN
+  - The delay grows after each failure; a `Retry-After` header is respected, up to 60s
+  - An attempt that downloaded at least 1 MiB resets the counter
+  - Other HTTP errors, such as 404, switch to the next CDN without a retry
+  - After all CDNs fail or the checksum is wrong, the file is queued again up to 2 times, each time starting from the next CDN
 - **Worker Defaults**:
   - Verification workers: `8`
   - Download workers: `4`
-- **Timeouts**: 30s for index/config fetches, extended timeout for transfers
+- **Timeouts**: 30s for index/config fetches; for file transfers, 10s to connect and 30s without new data, with no limit on total time
 - **Logging**:
   - Errors: `logs.log`
 - **Progress**:
@@ -121,10 +126,11 @@ For detailed guides, workflow overview, and deeper technical explanations, see t
 - **Safe interruption?** Yes, via CTRL-C
 - **What happens on interruption?** Completed files are kept; the summary shows failed and unprocessed counts separately
 - **Why MD5?** Matches upstream checksums for integrity
+- **What are the `.part` files?** Unfinished downloads. The next run resumes them, and they are removed when the file is complete
 
 ## 🧪 Development
 ### Environment Setup
-- **Required**: Rust nightly (1.87.0-nightly+)
+- **Required**: Rust 1.88+
 - **Dependencies**:
   - `reqwest`
   - `indicatif`

@@ -1,4 +1,4 @@
-use std::{io::Write, path::Path};
+use std::path::Path;
 
 use colored::Colorize;
 use reqwest::Client;
@@ -10,6 +10,7 @@ use crate::config::{
     cfg::{Config, ResourceItem},
     status::Status,
 };
+use crate::io::util::ask_choice;
 
 struct Content {
     videos: bool,
@@ -18,50 +19,29 @@ struct Content {
 
 fn choose_content() -> Result<Option<Content>, String> {
     println!("\n{} Additional Resource Selection", Status::info());
-    for (number, label) in [
-        (1, "Videos"),
-        (2, "Core hotfixes"),
-        (3, "Both"),
-        (4, "Cancel"),
-    ] {
-        println!("{} {number}. {label}", Status::question());
+    let options = ["Videos", "Core hotfixes", "Both", "Cancel"];
+    for (i, label) in options.iter().enumerate() {
+        println!("{} {}. {label}", Status::question(), i + 1);
     }
-    loop {
-        print!(
-            "\n{} Choose resources to download (1, 2, 3 or 4): ",
-            Status::question()
-        );
-        std::io::stdout().flush().map_err(|e| e.to_string())?;
-        let input = crate::io::util::read_line().map_err(|e| e.to_string())?;
-        if input.is_empty() {
-            return Err("Input closed before resource selection".into());
-        }
-        match input.trim() {
-            "1" => {
-                return Ok(Some(Content {
-                    videos: true,
-                    core: false,
-                }));
-            }
-            "2" => {
-                return Ok(Some(Content {
-                    videos: false,
-                    core: true,
-                }));
-            }
-            "3" => {
-                return Ok(Some(Content {
-                    videos: true,
-                    core: true,
-                }));
-            }
-            "4" => return Ok(None),
-            _ => println!(
-                "{} Invalid choice, please enter 1, 2, 3 or 4",
-                Status::error()
-            ),
-        }
-    }
+    println!();
+
+    let selected = ask_choice("Choose resources to download", options.len())?;
+    let content = match options[selected] {
+        "Videos" => Content {
+            videos: true,
+            core: false,
+        },
+        "Core hotfixes" => Content {
+            videos: false,
+            core: true,
+        },
+        "Both" => Content {
+            videos: true,
+            core: true,
+        },
+        _ => return Ok(None),
+    };
+    Ok(Some(content))
 }
 
 pub async fn discover_resources(

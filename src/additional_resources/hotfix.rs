@@ -11,7 +11,7 @@ use super::{
 use crate::{
     config::cfg::{Checksum, ResourceItem},
     config::status::Status,
-    network::client::build_download_url,
+    network::{client::build_download_url, mirrors::try_mirrors},
 };
 
 pub struct HotfixPlan {
@@ -127,43 +127,25 @@ pub(super) async fn discover_core(
             } else {
                 format!("{}/Windows/{version}/Manifest{group}.txt", context.mix)
             };
-            let mut found = None;
-            let mut last_error = String::new();
-            for prefix in &context.prefixes {
-                let url = build_download_url(prefix, &route);
-                let result = async {
-                    let bytes = fetch_bytes(client, &url).await?;
-                    if !format!("{:x}", Sha1::digest(&bytes)).eq_ignore_ascii_case(hash) {
-                        return Err(format!("Core manifest SHA-1 mismatch from {prefix}"));
-                    }
-                    let data = settings.crypto.decode(&bytes)?;
-                    if legacy {
-                        return parse_patch_list(
-                            &data,
-                            &context.package_version,
-                            &group,
-                            &context.res,
-                        );
-                    }
-                    parse_manifest(
-                        &data,
-                        &context.package_version,
-                        version,
-                        &group,
-                        &context.res,
-                    )
+            let items = try_mirrors(&context.prefixes, async |prefix| {
+                let bytes = fetch_bytes(client, &build_download_url(prefix, &route)).await?;
+                if !format!("{:x}", Sha1::digest(&bytes)).eq_ignore_ascii_case(hash) {
+                    return Err(format!("Core manifest SHA-1 mismatch from {prefix}"));
                 }
-                .await;
-                match result {
-                    Ok(items) => {
-                        found = Some(items);
-                        break;
-                    }
-                    Err(error) => last_error = error,
+                let data = settings.crypto.decode(&bytes)?;
+                if legacy {
+                    return parse_patch_list(&data, &context.package_version, &group, &context.res);
                 }
-            }
-            let items = found
-                .ok_or_else(|| format!("No valid {group} manifest for {version}: {last_error}"))?;
+                parse_manifest(
+                    &data,
+                    &context.package_version,
+                    version,
+                    &group,
+                    &context.res,
+                )
+            })
+            .await
+            .map_err(|error| format!("No valid {group} manifest for {version}: {error}"))?;
             plan.resources.extend(items);
             plan.versions.insert(group, version.to_string());
         }
