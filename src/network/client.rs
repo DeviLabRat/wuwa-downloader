@@ -1,34 +1,76 @@
 use colored::Colorize;
 use indicatif::ProgressBar;
-use reqwest::{Client, StatusCode};
-use serde_json::{Value, from_str};
+use reqwest::header::{RANGE, RETRY_AFTER};
+use reqwest::{Client, Response, StatusCode};
+use serde_json::Value;
 use std::{
+    error::Error,
     io::{self, Write},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::io::AsyncWriteExt;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep, sleep_until};
 
-use crate::config::cfg::Config;
+use crate::config::cfg::{Config, ResourceItem};
 use crate::config::status::Status;
 use crate::download::progress::DownloadProgress;
-use crate::io::file::{file_size, get_filename, resource_local_path};
+use crate::io::file::{file_size, get_filename, part_path, resource_local_path};
 use crate::io::logging::{SharedLogFile, log_error};
-use crate::io::util::{clear_screen, get_version, read_line};
+use crate::io::util::{ask_choice, clear_screen, get_version, read_line};
+use crate::network::mirrors::{host, try_mirrors};
 
 const INDEX_URL: &str = "https://gist.githubusercontent.com/DeviLabRat/5fa94fba3dcd269744c4f8dd107916a2/raw/9a4f6f39b68ac6280a026c606c932e3a181a3ffd/wuwa.json";
-const MAX_RETRIES: usize = 3;
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10_000);
+const MAX_RETRIES: u32 = 3;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const JSON_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+const PROGRESS_THRESHOLD: u64 = 1024 * 1024;
 
-enum DownloadAttemptResult {
+pub fn build_client() -> Result<Client, String> {
+    Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .http1_only()
+        .build()
+        .map_err(|e| format!("Failed to create HTTP client: {}", describe_error(&e)))
+}
+
+pub fn describe_error(error: &reqwest::Error) -> String {
+    let mut text = if error.is_timeout() {
+        format!("Timeout: {error}")
+    } else {
+        error.to_string()
+    };
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    text
+}
+
+enum AttemptResult {
     Completed,
-    Retryable(String),
+    Retryable {
+        error: String,
+        retry_after: Option<Duration>,
+    },
     RangeNotSatisfiable,
     RangeUnsupported,
     HttpError(String),
     Interrupted,
+}
+
+impl AttemptResult {
+    fn retryable(error: String) -> Self {
+        Self::Retryable {
+            error,
+            retry_after: None,
+        }
+    }
 }
 
 enum CdnDownloadResult {
@@ -46,79 +88,45 @@ pub fn build_download_url(base_url: &str, dest: &str) -> String {
     )
 }
 
-async fn decompress_if_gzipped(response: reqwest::Response) -> Result<String, String> {
-    response
-        .text()
-        .await
-        .map_err(|e| format!("Error reading response text: {}", e))
-}
-
-pub async fn fetch_index(
-    client: &Client,
-    index_url: &str,
-    log_file: &SharedLogFile,
-) -> Result<Value, String> {
-    println!("{} Fetching index file...", Status::info());
-
-    let response = match client
-        .get(index_url)
-        .timeout(Duration::from_secs(30))
+pub async fn fetch_json(client: &Client, url: &str) -> Result<Value, String> {
+    let response = client
+        .get(url)
+        .timeout(JSON_TIMEOUT)
         .send()
         .await
-    {
-        Ok(resp) => resp,
-        Err(e) => {
-            let msg = format!("Error fetching index file: {}", e);
-            log_error(log_file, &msg);
-            return Err(msg);
-        }
-    };
+        .map_err(|e| format!("Network error: {}", describe_error(&e)))?;
 
     if !response.status().is_success() {
-        let msg = format!("Error fetching index file: HTTP {}", response.status());
-        log_error(log_file, &msg);
-        return Err(msg);
+        return Err(format!("Server error: HTTP {}", response.status()));
     }
 
-    let text = match decompress_if_gzipped(response).await {
-        Ok(t) => t,
-        Err(e) => {
-            let msg = format!("Error processing index file: {}", e);
-            log_error(log_file, &msg);
-            return Err(msg);
+    let text = response
+        .text()
+        .await
+        .map_err(|e| format!("Error reading response: {}", describe_error(&e)))?;
+    serde_json::from_str(&text).map_err(|e| format!("Invalid JSON: {}", e))
+}
+
+pub async fn fetch_index<T>(
+    client: &Client,
+    mirrors: &[String],
+    log_file: &SharedLogFile,
+    parse: impl Fn(&Value) -> Result<T, String>,
+) -> Result<T, String> {
+    println!("{} Fetching index file...", Status::info());
+
+    let index = try_mirrors(mirrors, async |url| {
+        let result = fetch_json(client, url).await.and_then(|data| parse(&data));
+        if let Err(error) = &result {
+            log_error(log_file, &format!("Index file {url} failed: {error}"));
         }
-    };
+        result
+    })
+    .await
+    .map_err(|e| format!("Error fetching index file: {}", e))?;
 
     println!("{} Index file downloaded successfully", Status::success());
-
-    match from_str(&text) {
-        Ok(v) => Ok(v),
-        Err(e) => {
-            let msg = format!("Error parsing index file JSON: {}", e);
-            log_error(log_file, &msg);
-            Err(msg)
-        }
-    }
-}
-
-async fn remove_partial_file(path: &Path) {
-    if tokio::fs::try_exists(path).await.unwrap_or(false) {
-        let _ = tokio::fs::remove_file(path).await;
-    }
-}
-
-async fn rollback_counted_bytes(
-    progress: &DownloadProgress,
-    total_pb: &ProgressBar,
-    counted_bytes_for_file: &mut u64,
-) {
-    let amount = *counted_bytes_for_file;
-    if amount == 0 {
-        return;
-    }
-
-    progress.rollback_downloaded_bytes(total_pb, amount).await;
-    *counted_bytes_for_file = 0;
+    Ok(index)
 }
 
 async fn wait_for_stop(should_stop: &AtomicBool) {
@@ -127,263 +135,258 @@ async fn wait_for_stop(should_stop: &AtomicBool) {
     }
 }
 
-async fn count_total_progress(
-    progress: &DownloadProgress,
-    total_pb: &ProgressBar,
-    counted_bytes_for_file: &mut u64,
-    amount: u64,
-    track_total: bool,
-) {
-    if amount == 0 || !track_total {
-        return;
-    }
-
-    progress.add_downloaded_bytes(total_pb, amount).await;
-    *counted_bytes_for_file += amount;
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn download_single_file(
-    client: &Client,
-    url: &str,
-    path: &Path,
-    should_stop: &std::sync::atomic::AtomicBool,
-    progress: &DownloadProgress,
-    total_pb: &ProgressBar,
-    task_pb: &ProgressBar,
-    allow_resume: bool,
-    counted_bytes_for_file: &mut u64,
-    track_total: bool,
-) -> DownloadAttemptResult {
-    let local_size = file_size(path).await;
-    let use_range = allow_resume && local_size > 0;
-
-    let request = client
-        .get(url)
-        .timeout(DOWNLOAD_TIMEOUT)
-        .header("Connection", "keep-alive");
-
-    let request = if use_range {
-        request.header("Range", format!("bytes={}-", local_size))
-    } else {
-        request
-    };
-
-    let mut response = match tokio::select! {
-        _ = wait_for_stop(should_stop) => return DownloadAttemptResult::Interrupted,
-        resp = request.send() => resp,
-    } {
-        Ok(resp) => resp,
-        Err(e) => return DownloadAttemptResult::Retryable(format!("Network error: {}", e)),
-    };
-
-    if response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
-        return DownloadAttemptResult::RangeNotSatisfiable;
-    }
-
-    if use_range && response.status() == StatusCode::OK {
-        // Range request was ignored (common when server does not support byte ranges).
-        let _accept_ranges = response
-            .headers()
-            .get("accept-ranges")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        return DownloadAttemptResult::RangeUnsupported;
-    }
-
-    if !response.status().is_success() && response.status() != StatusCode::PARTIAL_CONTENT {
-        return DownloadAttemptResult::HttpError(format!("HTTP error: {}", response.status()));
-    }
-
-    let append_mode = use_range && response.status() == StatusCode::PARTIAL_CONTENT;
-    let mut options = tokio::fs::OpenOptions::new();
-    options.create(true);
-
-    if append_mode {
-        options.append(true);
-        task_pb.set_position(local_size);
-        if *counted_bytes_for_file == 0 {
-            count_total_progress(
-                progress,
-                total_pb,
-                counted_bytes_for_file,
-                local_size,
-                track_total,
-            )
-            .await;
-        }
-    } else {
-        options.write(true).truncate(true);
-        task_pb.set_position(0);
-    }
-
-    let mut file = match options.open(path).await {
-        Ok(file) => file,
-        Err(e) => return DownloadAttemptResult::Retryable(format!("File open error: {}", e)),
-    };
-
-    loop {
-        if should_stop.load(std::sync::atomic::Ordering::SeqCst) {
-            return DownloadAttemptResult::Interrupted;
-        }
-
-        let chunk = match tokio::select! {
-            _ = wait_for_stop(should_stop) => return DownloadAttemptResult::Interrupted,
-            chunk = response.chunk() => chunk,
-        } {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) => break,
-            Err(e) => return DownloadAttemptResult::Retryable(format!("Read error: {}", e)),
-        };
-
-        if let Err(e) = file.write_all(&chunk).await {
-            return DownloadAttemptResult::Retryable(format!("Write error: {}", e));
-        }
-
-        let size = chunk.len() as u64;
-        task_pb.inc(size);
-        count_total_progress(
-            progress,
-            total_pb,
-            counted_bytes_for_file,
-            size,
-            track_total,
+fn is_retryable(status: StatusCode) -> bool {
+    status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
         )
-        .await;
-    }
-
-    if let Err(e) = file.flush().await {
-        return DownloadAttemptResult::Retryable(format!("File flush error: {}", e));
-    }
-
-    DownloadAttemptResult::Completed
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn try_download_with_cdns(
-    client: &Client,
-    config: &Config,
-    dest: &str,
-    path: &Path,
-    log_file: &SharedLogFile,
-    should_stop: &std::sync::atomic::AtomicBool,
-    progress: &DownloadProgress,
-    total_pb: &ProgressBar,
-    task_pb: &ProgressBar,
-    allow_resume: bool,
-    counted_bytes_for_file: &mut u64,
-    track_total: bool,
-) -> CdnDownloadResult {
-    let mut saw_range_unsupported = false;
-    let mut last_error = "Unknown error".to_string();
+fn retry_after(response: &Response) -> Option<Duration> {
+    let seconds = response.headers().get(RETRY_AFTER)?.to_str().ok()?;
+    Some(Duration::from_secs(seconds.trim().parse().ok()?).min(MAX_RETRY_AFTER))
+}
 
-    for (i, base_url) in config.zip_bases.iter().enumerate() {
-        if should_stop.load(std::sync::atomic::Ordering::SeqCst) {
-            return CdnDownloadResult::Interrupted;
+fn backoff(failures: u32) -> Duration {
+    let jitter = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos()
+        % 250;
+    Duration::from_secs(1 << failures.saturating_sub(1).min(5))
+        + Duration::from_millis(jitter.into())
+}
+
+struct Transfer<'a> {
+    client: &'a Client,
+    should_stop: &'a AtomicBool,
+    progress: &'a DownloadProgress,
+    total_pb: &'a ProgressBar,
+    task_pb: &'a ProgressBar,
+    log_file: &'a SharedLogFile,
+    name: String,
+    remote_path: String,
+    part: &'a Path,
+    expected_size: Option<u64>,
+    counted_bytes: u64,
+}
+
+impl Transfer<'_> {
+    async fn set_position(&mut self, position: u64) {
+        self.task_pb.set_position(position);
+        if self.expected_size.is_none() {
+            return;
         }
+        if position >= self.counted_bytes {
+            self.progress
+                .add_downloaded_bytes(self.total_pb, position - self.counted_bytes)
+                .await;
+        } else {
+            self.progress
+                .rollback_downloaded_bytes(self.total_pb, self.counted_bytes - position)
+                .await;
+        }
+        self.counted_bytes = position;
+    }
 
-        let url = build_download_url(base_url, dest);
-        let mut retries = MAX_RETRIES;
+    async fn discard_part(&mut self) {
+        let _ = tokio::fs::remove_file(self.part).await;
+        self.set_position(0).await;
+    }
 
-        while retries > 0 {
-            let local_size = if allow_resume {
-                file_size(path).await
-            } else {
-                0
-            };
-            let attempt = download_single_file(
-                client,
-                &url,
-                path,
-                should_stop,
-                progress,
-                total_pb,
-                task_pb,
-                allow_resume,
-                counted_bytes_for_file,
-                track_total,
-            )
-            .await;
-
-            match attempt {
-                DownloadAttemptResult::Completed => {
-                    return CdnDownloadResult::Success;
-                }
-                DownloadAttemptResult::Interrupted => {
-                    return CdnDownloadResult::Interrupted;
-                }
-                DownloadAttemptResult::Retryable(err) => {
-                    last_error = err;
-                    retries -= 1;
-                    if !allow_resume {
-                        rollback_counted_bytes(progress, total_pb, counted_bytes_for_file).await;
-                        task_pb.set_position(0);
-                    }
-                    if retries > 0 {
-                        task_pb.set_message(format!(
-                            "retrying {} ({} left)",
-                            get_filename(dest).yellow(),
-                            retries
-                        ));
-                    }
-                }
-                DownloadAttemptResult::RangeNotSatisfiable => {
-                    last_error = "Range not satisfiable, restarting file".to_string();
-                    retries -= 1;
-                    rollback_counted_bytes(progress, total_pb, counted_bytes_for_file).await;
-                    remove_partial_file(path).await;
-                    task_pb.set_position(0);
-                    task_pb.set_message(format!(
-                        "range invalid, restarting {} ({} left)",
-                        get_filename(dest).yellow(),
-                        retries
-                    ));
-                }
-                DownloadAttemptResult::RangeUnsupported => {
-                    if local_size > 0 {
-                        saw_range_unsupported = true;
-                        last_error = format!(
-                            "CDN {} does not support resuming {}",
-                            i + 1,
-                            get_filename(dest)
-                        );
-                        log_error(log_file, &last_error);
-                    }
-                    break;
-                }
-                DownloadAttemptResult::HttpError(err) => {
-                    last_error = err;
-                    log_error(
-                        log_file,
-                        &format!(
-                            "CDN {} failed for {}: {}",
-                            i + 1,
-                            get_filename(dest),
-                            last_error
-                        ),
-                    );
-                    break;
-                }
+    async fn attempt(&mut self, url: &str, allow_resume: bool) -> AttemptResult {
+        let local_size = if allow_resume {
+            file_size(self.part).await
+        } else {
+            0
+        };
+        if local_size > 0
+            && let Some(expected) = self.expected_size
+        {
+            if local_size == expected {
+                self.set_position(local_size).await;
+                return AttemptResult::Completed;
+            }
+            if local_size > expected {
+                return AttemptResult::RangeNotSatisfiable;
             }
         }
 
-        if retries == 0 {
-            log_error(
-                log_file,
-                &format!(
-                    "CDN {} retries exhausted for {}: {}",
-                    i + 1,
-                    get_filename(dest),
-                    last_error
-                ),
-            );
+        let mut request = self.client.get(url);
+        if local_size > 0 {
+            request = request.header(RANGE, format!("bytes={}-", local_size));
+        }
+
+        let response = tokio::select! {
+            _ = wait_for_stop(self.should_stop) => return AttemptResult::Interrupted,
+            response = request.send() => match response {
+                Ok(response) => response,
+                Err(e) => return AttemptResult::retryable(format!("Network error: {}", describe_error(&e))),
+            },
+        };
+
+        let status = response.status();
+        if status == StatusCode::RANGE_NOT_SATISFIABLE {
+            return AttemptResult::RangeNotSatisfiable;
+        }
+        if is_retryable(status) {
+            return AttemptResult::Retryable {
+                error: format!("HTTP error: {}", status),
+                retry_after: retry_after(&response),
+            };
+        }
+        if !status.is_success() {
+            return AttemptResult::HttpError(format!("HTTP error: {}", status));
+        }
+        if local_size > 0 && status != StatusCode::PARTIAL_CONTENT {
+            return AttemptResult::RangeUnsupported;
+        }
+
+        let mut options = tokio::fs::OpenOptions::new();
+        options.create(true);
+        if local_size > 0 {
+            options.append(true);
+        } else {
+            options.write(true).truncate(true);
+        }
+        let mut file = match options.open(self.part).await {
+            Ok(file) => file,
+            Err(e) => return AttemptResult::retryable(format!("File open error: {}", e)),
+        };
+        self.set_position(local_size).await;
+
+        let result = self.receive(response, &mut file, local_size).await;
+        match file.flush().await {
+            Ok(()) => result,
+            Err(e) => AttemptResult::retryable(format!("File flush error: {}", e)),
         }
     }
 
-    if allow_resume && saw_range_unsupported {
-        CdnDownloadResult::RetryWithoutResume
-    } else {
-        CdnDownloadResult::Failed(last_error)
+    async fn receive(
+        &mut self,
+        mut response: Response,
+        file: &mut tokio::fs::File,
+        mut position: u64,
+    ) -> AttemptResult {
+        loop {
+            let chunk = tokio::select! {
+                _ = wait_for_stop(self.should_stop) => return AttemptResult::Interrupted,
+                chunk = response.chunk() => chunk,
+            };
+            let chunk = match chunk {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => return AttemptResult::Completed,
+                Err(e) => {
+                    return AttemptResult::retryable(format!("Read error: {}", describe_error(&e)));
+                }
+            };
+            if let Err(e) = file.write_all(&chunk).await {
+                return AttemptResult::retryable(format!("Write error: {}", e));
+            }
+            position += chunk.len() as u64;
+            self.set_position(position).await;
+        }
+    }
+
+    async fn download_from_cdns(
+        &mut self,
+        config: &Config,
+        allow_resume: bool,
+        pipeline_attempt: usize,
+    ) -> CdnDownloadResult {
+        struct Cdn {
+            host: String,
+            url: String,
+            failures: u32,
+            ready_at: Instant,
+        }
+
+        let mut cdns: Vec<Cdn> = config
+            .zip_bases
+            .iter()
+            .cycle()
+            .skip(pipeline_attempt)
+            .take(config.zip_bases.len())
+            .map(|base| Cdn {
+                host: host(base),
+                url: build_download_url(base, &self.remote_path),
+                failures: 0,
+                ready_at: Instant::now(),
+            })
+            .collect();
+        let mut best_size = if allow_resume {
+            file_size(self.part).await
+        } else {
+            0
+        };
+        let mut saw_range_unsupported = false;
+        let mut last_error = "No CDN available".to_string();
+
+        loop {
+            let now = Instant::now();
+            let Some(index) =
+                (0..cdns.len()).min_by_key(|&i| (cdns[i].ready_at.max(now), cdns[i].failures, i))
+            else {
+                break;
+            };
+            tokio::select! {
+                biased;
+                _ = wait_for_stop(self.should_stop) => return CdnDownloadResult::Interrupted,
+                _ = sleep_until(cdns[index].ready_at) => {}
+            }
+
+            let result = self.attempt(&cdns[index].url, allow_resume).await;
+            let cdn = &mut cdns[index];
+            let mut give_up = false;
+            let error = match result {
+                AttemptResult::Completed => return CdnDownloadResult::Success,
+                AttemptResult::Interrupted => return CdnDownloadResult::Interrupted,
+                AttemptResult::Retryable { error, retry_after } => {
+                    let size = file_size(self.part).await;
+                    if size >= best_size + PROGRESS_THRESHOLD {
+                        cdn.failures = 0;
+                    } else {
+                        cdn.failures += 1;
+                    }
+                    best_size = best_size.max(size);
+                    cdn.ready_at =
+                        Instant::now() + retry_after.unwrap_or_else(|| backoff(cdn.failures));
+                    error
+                }
+                AttemptResult::RangeNotSatisfiable => {
+                    cdn.failures += 1;
+                    self.discard_part().await;
+                    "Range not satisfiable, restarting file".to_string()
+                }
+                AttemptResult::RangeUnsupported => {
+                    saw_range_unsupported = true;
+                    give_up = true;
+                    "Resuming is not supported".to_string()
+                }
+                AttemptResult::HttpError(error) => {
+                    give_up = true;
+                    error
+                }
+            };
+
+            log_error(
+                self.log_file,
+                &format!("CDN {} failed for {}: {}", cdn.host, self.name, error),
+            );
+            self.task_pb
+                .set_message(format!("retrying {}", get_filename(&self.name).yellow()));
+            last_error = error;
+            if give_up || cdn.failures >= MAX_RETRIES {
+                cdns.remove(index);
+            }
+        }
+
+        if saw_range_unsupported {
+            CdnDownloadResult::RetryWithoutResume
+        } else {
+            CdnDownloadResult::Failed(last_error)
+        }
     }
 }
 
@@ -391,117 +394,65 @@ async fn try_download_with_cdns(
 pub async fn download_file(
     client: &Client,
     config: &Config,
-    dest: &str,
+    item: &ResourceItem,
+    pipeline_attempt: usize,
     folder: &Path,
-    expected_size: Option<u64>,
     log_file: &SharedLogFile,
-    should_stop: &std::sync::atomic::AtomicBool,
+    should_stop: &AtomicBool,
     progress: &DownloadProgress,
     total_pb: &ProgressBar,
     task_pb: &ProgressBar,
 ) -> bool {
-    if should_stop.load(std::sync::atomic::Ordering::SeqCst) {
-        return false;
-    }
-
-    let normalized_dest = dest.replace('\\', "/");
-    let path = resource_local_path(folder, &normalized_dest);
-    let filename = get_filename(&normalized_dest);
-    let mut counted_bytes_for_file = 0_u64;
-    let track_total = expected_size.is_some();
-
-    if let Some(total) = expected_size {
-        task_pb.set_length(total);
-    } else {
-        task_pb.set_length(0);
-    }
+    let path = resource_local_path(folder, &item.dest);
+    let part = part_path(&path, item.md5.as_deref());
 
     if let Some(parent) = path.parent()
         && let Err(e) = tokio::fs::create_dir_all(parent).await
     {
         log_error(
             log_file,
-            &format!("Directory error for {}: {}", normalized_dest, e),
+            &format!("Directory error for {}: {}", item.dest, e),
         );
-        task_pb.set_message(format!("directory error: {}", e));
         return false;
     }
 
-    let first_pass = try_download_with_cdns(
+    let mut transfer = Transfer {
         client,
-        config,
-        &normalized_dest,
-        &path,
-        log_file,
         should_stop,
         progress,
         total_pb,
         task_pb,
-        true,
-        &mut counted_bytes_for_file,
-        track_total,
-    )
-    .await;
+        log_file,
+        name: item.dest.clone(),
+        remote_path: item.dest.replace('\\', "/"),
+        part: &part,
+        expected_size: item.size,
+        counted_bytes: 0,
+    };
 
-    match first_pass {
-        CdnDownloadResult::Interrupted => return false,
-        CdnDownloadResult::Success => {}
-        CdnDownloadResult::RetryWithoutResume => {
-            task_pb.set_message(format!(
-                "CDN does not support resume, restarting {}",
-                filename.yellow()
-            ));
-            rollback_counted_bytes(progress, total_pb, &mut counted_bytes_for_file).await;
-            remove_partial_file(&path).await;
-            task_pb.set_position(0);
-
-            match try_download_with_cdns(
-                client,
-                config,
-                &normalized_dest,
-                &path,
-                log_file,
-                should_stop,
-                progress,
-                total_pb,
-                task_pb,
-                false,
-                &mut counted_bytes_for_file,
-                track_total,
-            )
-            .await
-            {
-                CdnDownloadResult::Success => {}
-                CdnDownloadResult::Interrupted => return false,
-                CdnDownloadResult::RetryWithoutResume => {
-                    log_error(
-                        log_file,
-                        &format!("No CDN supports full redownload for {}", normalized_dest),
-                    );
-                    return false;
-                }
-                CdnDownloadResult::Failed(err) => {
-                    log_error(
-                        log_file,
-                        &format!(
-                            "Failed downloading {} after fallback: {}",
-                            normalized_dest, err
-                        ),
-                    );
-                    return false;
-                }
-            }
-        }
-        CdnDownloadResult::Failed(err) => {
-            log_error(
-                log_file,
-                &format!("All CDNs failed for {}: {}", normalized_dest, err),
-            );
-            return false;
-        }
+    let mut result = transfer
+        .download_from_cdns(config, item.md5.is_some(), pipeline_attempt)
+        .await;
+    if let CdnDownloadResult::RetryWithoutResume = result {
+        transfer.discard_part().await;
+        result = transfer
+            .download_from_cdns(config, false, pipeline_attempt)
+            .await;
     }
 
-    true
+    match result {
+        CdnDownloadResult::Success => true,
+        CdnDownloadResult::Interrupted => false,
+        CdnDownloadResult::RetryWithoutResume => unreachable!("only possible when resuming"),
+        CdnDownloadResult::Failed(error) => {
+            log_error(
+                log_file,
+                &format!("All CDNs failed for {}: {}", item.dest, error),
+            );
+            transfer.set_position(0).await;
+            false
+        }
+    }
 }
 
 pub fn ask_download_mode(_client: &Client) -> Result<String, String> {
@@ -515,20 +466,11 @@ pub fn ask_download_mode(_client: &Client) -> Result<String, String> {
         Status::question()
     );
 
-    loop {
-        print!("\n{} Choose download mode (1 or 2): ", Status::question());
-        io::stdout()
-            .flush()
-            .map_err(|e| format!("Failed to flush stdout: {}", e))?;
+    println!();
 
-        let input = read_line().map_err(|e| format!("Failed to read input: {}", e))?;
-
-        match input.trim() {
-            "1" => return Ok("latest".to_string()),
-            "2" => return Ok("custom".to_string()),
-            _ => println!("{} Invalid choice, please enter 1 or 2", Status::error()),
-        }
-    }
+    let modes = ["latest", "custom"];
+    let selected = ask_choice("Choose download mode", modes.len())?;
+    Ok(modes[selected].to_string())
 }
 
 pub fn get_custom_config(_client: &Client) -> Result<Config, String> {
@@ -581,7 +523,7 @@ pub fn get_custom_config(_client: &Client) -> Result<Config, String> {
 
     println!("\n{} Configuration loaded successfully", Status::success());
     Ok(Config {
-        index_urls: vec![index_url],
+        index_urls: vec![vec![index_url]],
         zip_bases: vec![base_url],
     })
 }
@@ -598,19 +540,7 @@ pub async fn get_config(client: &Client) -> Result<Config, String> {
     clear_screen();
     println!("{} Fetching download configuration...", Status::info());
 
-    let response = client
-        .get(&selected_index_url)
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(|e| format!("Network error: {}", e))?;
-
-    if !response.status().is_success() {
-        return Err(format!("Server error: HTTP {}", response.status()));
-    }
-
-    let config_text = decompress_if_gzipped(response).await?;
-    let config: Value = from_str(&config_text).map_err(|e| format!("Invalid JSON: {}", e))?;
+    let config = fetch_json(client, &selected_index_url).await?;
 
     if config.get("resourcePacks").is_some() {
         return parse_pack_config(&config, ask_texture_variant()?);
@@ -628,23 +558,11 @@ pub async fn get_config(client: &Client) -> Result<Config, String> {
             println!("{} Using predownload.config", Status::info());
             "predownload"
         }
-        (true, true) => loop {
-            print!(
-                "{} Choose config to use (1=default, 2=predownload): ",
-                Status::question()
-            );
-            io::stdout()
-                .flush()
-                .map_err(|e| format!("Failed to flush stdout: {}", e))?;
-
-            let input = read_line().map_err(|e| format!("Failed to read input: {}", e))?;
-
-            match input.trim() {
-                "1" => break "default",
-                "2" => break "predownload",
-                _ => println!("{} Invalid choice, please enter 1 or 2", Status::error()),
-            }
-        },
+        (true, true) => {
+            let configs = ["default", "predownload"];
+            println!("1. default\n2. predownload");
+            configs[ask_choice("Choose config to use", configs.len())?]
+        }
         (false, false) => {
             return Err(
                 "Neither default.config nor predownload.config found in response".to_string(),
@@ -701,6 +619,9 @@ pub async fn get_config(client: &Client) -> Result<Config, String> {
 
                         let input =
                             read_line().map_err(|e| format!("Failed to read input: {}", e))?;
+                        if input.is_empty() {
+                            return Err("Input closed before CDN list selection".into());
+                        }
 
                         match input.trim().to_lowercase().as_str() {
                             "y" | "yes" | "" => {
@@ -750,32 +671,20 @@ pub async fn get_config(client: &Client) -> Result<Config, String> {
         return Err("No valid CDN URLs found".to_string());
     }
 
-    let full_index_url = build_download_url(&cdn_urls[0], index_file);
-    let zip_bases = cdn_urls
-        .iter()
-        .map(|cdn| build_download_url(cdn, base_url))
-        .collect();
-
     Ok(Config {
-        index_urls: vec![full_index_url],
-        zip_bases,
+        index_urls: vec![mirror_urls(&cdn_urls, index_file)],
+        zip_bases: mirror_urls(&cdn_urls, base_url),
     })
 }
 
+fn mirror_urls(cdns: &[String], path: &str) -> Vec<String> {
+    cdns.iter()
+        .map(|cdn| build_download_url(cdn, path))
+        .collect()
+}
+
 pub async fn fetch_gist(client: &Client) -> Result<String, String> {
-    let response = client
-        .get(INDEX_URL)
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(|e| format!("Network error: {}", e))?;
-
-    if !response.status().is_success() {
-        return Err(format!("Server error: HTTP {}", response.status()));
-    }
-
-    let gist_data_text = decompress_if_gzipped(response).await?;
-    let gist_data: Value = from_str(&gist_data_text).map_err(|e| format!("Invalid JSON: {}", e))?;
+    let gist_data = fetch_json(client, INDEX_URL).await?;
 
     clear_screen();
 
@@ -791,24 +700,12 @@ pub async fn fetch_gist(client: &Client) -> Result<String, String> {
     for (i, (cat, ver, label)) in entries.iter().enumerate() {
         let index_url = get_version(&gist_data, cat, ver)?;
 
-        let resp = match client
-            .get(&index_url)
-            .timeout(Duration::from_secs(30))
-            .send()
-            .await
-        {
-            Ok(resp) => resp,
+        let version_json = match fetch_json(client, &index_url).await {
+            Ok(data) => data,
             Err(e) => {
                 println!("{} Failed to fetch {}: {}", Status::warning(), index_url, e);
-                continue;
+                Value::Null
             }
-        };
-
-        let version_json: Value = {
-            let version_text = decompress_if_gzipped(resp)
-                .await
-                .unwrap_or_else(|_| "{}".to_string());
-            from_str(&version_text).unwrap_or(Value::Null)
         };
 
         let version = version_json
@@ -823,47 +720,31 @@ pub async fn fetch_gist(client: &Client) -> Result<String, String> {
         println!("{}. {} ({})", i + 1, label, version);
     }
 
-    loop {
-        print!("{} Select version: ", Status::question());
-        io::stdout().flush().unwrap();
-
-        let input = read_line().map_err(|e| format!("Failed to read input: {}", e))?;
-
-        match input.trim() {
-            "1" => return get_version(&gist_data, "live", "os"),
-            "2" => return get_version(&gist_data, "live", "cn"),
-            "3" => return get_version(&gist_data, "beta", "os"),
-            "4" => return get_version(&gist_data, "beta", "cn"),
-            _ => println!("{} Invalid selection", Status::error()),
-        }
-    }
+    let (category, region, _) = entries[ask_choice("Select version", entries.len())?];
+    get_version(&gist_data, category, region)
 }
 
 fn ask_texture_variant() -> Result<&'static str, String> {
     println!("\n{} Texture quality:", Status::info());
     println!("1. SD (Standard)\n2. HD (High)\n3. UHD (Ultra High)");
-    loop {
-        print!("{} Select textures (1, 2 or 3): ", Status::question());
-        io::stdout().flush().map_err(|e| e.to_string())?;
-        match read_line().map_err(|e| e.to_string())?.trim() {
-            "1" => return Ok("SD"),
-            "2" => return Ok("HD"),
-            "3" => return Ok("UHD"),
-            _ => println!("{} Invalid choice, please enter 1, 2 or 3", Status::error()),
-        }
-    }
+    let textures = ["SD", "HD", "UHD"];
+    let selected = ask_choice("Select textures", textures.len())?;
+    Ok(textures[selected])
 }
 
 fn parse_pack_config(data: &Value, texture: &str) -> Result<Config, String> {
-    let cdns: Vec<&str> = data
+    let cdns: Vec<String> = data
         .get("cdnList")
         .and_then(Value::as_array)
         .ok_or("Missing CDN list")?
         .iter()
         .filter_map(|cdn| cdn.get("url").and_then(Value::as_str))
         .filter(|url| !url.is_empty())
+        .map(str::to_string)
         .collect();
-    let first_cdn = cdns.first().ok_or("No valid CDN URLs found")?;
+    if cdns.is_empty() {
+        return Err("No valid CDN URLs found".to_string());
+    }
     let pack_names = data
         .pointer(&format!("/bundles/{texture}/resourcePacks"))
         .and_then(Value::as_array)
@@ -886,15 +767,12 @@ fn parse_pack_config(data: &Value, texture: &str) -> Result<Config, String> {
             return Err(format!("Resource pack {name} has a different baseUrl"));
         }
         base_url = Some(base);
-        index_urls.push(build_download_url(first_cdn, field("indexFile")?));
+        index_urls.push(mirror_urls(&cdns, field("indexFile")?));
     }
     let base_url = base_url.ok_or_else(|| format!("Empty {texture} resource bundle"))?;
 
     Ok(Config {
         index_urls,
-        zip_bases: cdns
-            .iter()
-            .map(|cdn| build_download_url(cdn, base_url))
-            .collect(),
+        zip_bases: mirror_urls(&cdns, base_url),
     })
 }

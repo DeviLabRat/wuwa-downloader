@@ -12,7 +12,7 @@ use crate::config::cfg::{Config, DownloadOptions, ResourceItem};
 use crate::download::progress::{DownloadProgress, ProgressDisplay};
 use crate::io::file::{
     VerificationError, calculate_md5_interruptible, check_existing_file_interruptible, file_size,
-    resource_local_path,
+    install_part, part_path, resource_local_path,
 };
 use crate::io::logging::{SharedLogFile, log_error};
 use crate::network::client::download_file;
@@ -165,9 +165,9 @@ async fn download_worker(
         let ok = download_file(
             &client,
             &config,
-            &task.item.dest,
+            &task.item,
+            task.attempt,
             &folder,
-            task.expected_size,
             &log_file,
             &should_stop,
             &progress,
@@ -208,8 +208,15 @@ async fn download_worker(
                     task.item.dest
                 ),
             );
-            PipelineEvent::DownloadFailed {
-                dest: task.item.dest,
+            if task.attempt < MAX_PIPELINE_RETRIES {
+                PipelineEvent::NeedRetry(DownloadTask {
+                    attempt: task.attempt + 1,
+                    ..task
+                })
+            } else {
+                PipelineEvent::DownloadFailed {
+                    dest: task.item.dest,
+                }
             }
         };
         let _ = event_tx.send(event);
@@ -230,6 +237,7 @@ async fn post_verify_worker(
     while let Ok(task) = rx.recv().await {
         let filename = display_filename(&task.item.dest);
         let path = resource_local_path(&folder, &task.item.dest);
+        let part = part_path(&path, task.item.md5.as_deref());
 
         if should_stop.load(Ordering::SeqCst) {
             let _ = event_tx.send(PipelineEvent::PostVerifyAborted);
@@ -237,17 +245,25 @@ async fn post_verify_worker(
         }
 
         let verification = if let Some(expected_md5) = task.item.md5.as_deref() {
-            match calculate_md5_interruptible(&path, should_stop.clone()).await {
+            match calculate_md5_interruptible(&part, should_stop.clone()).await {
                 Ok(actual_md5) => Ok(actual_md5 == expected_md5),
                 Err(err) => Err(err),
             }
         } else if let Some(expected_size) = task.expected_size {
-            match tokio::fs::metadata(&path).await {
+            match tokio::fs::metadata(&part).await {
                 Ok(metadata) => Ok(metadata.len() == expected_size),
                 Err(err) => Err(VerificationError::Io(err)),
             }
         } else {
             Ok(true)
+        };
+
+        let verification = match verification {
+            Ok(true) => install_part(&part, &path)
+                .await
+                .map(|()| true)
+                .map_err(VerificationError::Io),
+            other => other,
         };
 
         match verification {
@@ -281,12 +297,12 @@ async fn post_verify_worker(
         }
 
         if task.item.size.is_some() {
-            let bytes_to_rollback = file_size(&path).await;
+            let bytes_to_rollback = file_size(&part).await;
             progress
                 .rollback_downloaded_bytes(&display.total_bar, bytes_to_rollback)
                 .await;
         }
-        remove_file_if_exists(&path).await;
+        remove_file_if_exists(&part).await;
 
         if task.attempt < MAX_PIPELINE_RETRIES {
             let _ = event_tx.send(PipelineEvent::NeedRetry(DownloadTask {
